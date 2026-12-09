@@ -1,0 +1,19 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+.flattened-pom.xml
+.mvn/
+*.class
+*.log
+*.jar
+*.war
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Environment & Local Benchmarks
+.env
+.env.local
+benchmark-results.json

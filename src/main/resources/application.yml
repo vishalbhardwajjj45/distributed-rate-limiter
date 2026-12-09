@@ -1,0 +1,46 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: distributed-rate-limiter
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
+      lettuce:
+        pool:
+          max-active: 64
+          max-idle: 32
+          min-idle: 8
+
+ratelimiter:
+  rpm-capacity: ${RATELIMIT_RPM_CAPACITY:60}
+  rpm-refill-per-second: ${RATELIMIT_RPM_REFILL_PER_SECOND:1.0}
+  tpm-capacity: ${RATELIMIT_TPM_CAPACITY:20000}
+  tpm-refill-per-second: ${RATELIMIT_TPM_REFILL_PER_SECOND:333.33}
+
+llm:
+  mock-mode: ${LLM_MOCK_MODE:true}
+  openai-api-key: ${OPENAI_API_KEY:}
+  primary-model: ${PRIMARY_MODEL:gpt-4o}
+  fallback-model: ${FALLBACK_MODEL:gpt-4o-mini}
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      primaryLlm:
+        registerHealthIndicator: true
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 6
+        minimumNumberOfCalls: 3
+        failureRateThreshold: 50
+        waitDurationInOpenState: 5s
+        permittedNumberOfCallsInHalfOpenState: 2
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,circuitbreakers
