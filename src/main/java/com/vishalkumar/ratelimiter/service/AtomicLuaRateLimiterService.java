@@ -2,16 +2,20 @@ package com.vishalkumar.ratelimiter.service;
 
 import com.vishalkumar.ratelimiter.config.RateLimiterProperties;
 import com.vishalkumar.ratelimiter.model.RateLimitDecision;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.UUID;
 
 /**
- * Race-free Token Bucket rate limiter executing refill + check + decrement inside
- * a single atomic Redis Lua script invocation.
+ * Race-free Rate Limiter supporting:
+ *   1. Single-bucket Token Bucket (atomic Redis Lua)
+ *   2. Dual-quota RPM + TPM Token Bucket (atomic Redis Lua)
+ *   3. Sliding Window Log (atomic Redis ZSET Lua)
  */
 @Service
 public class AtomicLuaRateLimiterService implements RateLimiter {
@@ -23,18 +27,25 @@ public class AtomicLuaRateLimiterService implements RateLimiter {
     private final DefaultRedisScript<List> tokenBucketScript;
     @SuppressWarnings("rawtypes")
     private final DefaultRedisScript<List> dualTokenBucketScript;
+    @SuppressWarnings("rawtypes")
+    private final DefaultRedisScript<List> slidingWindowScript;
     private final RateLimiterProperties properties;
+    private final MeterRegistry meterRegistry;
 
     public AtomicLuaRateLimiterService(
             StringRedisTemplate redisTemplate,
             @Qualifier("tokenBucketScript") @SuppressWarnings("rawtypes") DefaultRedisScript<List> tokenBucketScript,
             @Qualifier("dualTokenBucketScript") @SuppressWarnings("rawtypes") DefaultRedisScript<List> dualTokenBucketScript,
-            RateLimiterProperties properties
+            @Qualifier("slidingWindowScript") @SuppressWarnings("rawtypes") DefaultRedisScript<List> slidingWindowScript,
+            RateLimiterProperties properties,
+            MeterRegistry meterRegistry
     ) {
         this.redisTemplate = redisTemplate;
         this.tokenBucketScript = tokenBucketScript;
         this.dualTokenBucketScript = dualTokenBucketScript;
+        this.slidingWindowScript = slidingWindowScript;
         this.properties = properties;
+        this.meterRegistry = meterRegistry;
     }
 
     @Override
@@ -58,6 +69,35 @@ public class AtomicLuaRateLimiterService implements RateLimiter {
         boolean allowed = toLong(result.get(0)) == 1L;
         long remaining = toLong(result.get(1));
         long retryAfter = toLong(result.get(2));
+        recordMetric("token_bucket", allowed);
+        return new RateLimitDecision(allowed, remaining, 0L, retryAfter);
+    }
+
+    /**
+     * Exact Sliding Window Log rate limiter backed by Redis ZSET + Lua.
+     */
+    public RateLimitDecision tryConsumeSlidingWindow(
+            String key,
+            long limit,
+            long windowSeconds,
+            long requestedUnits
+    ) {
+        String memberPrefix = UUID.randomUUID().toString();
+        List<?> result = redisTemplate.execute(
+                slidingWindowScript,
+                List.of(key),
+                String.valueOf(limit),
+                String.valueOf(Math.max(1L, windowSeconds)),
+                String.valueOf(Math.max(1L, requestedUnits)),
+                memberPrefix
+        );
+        if (result == null || result.size() < 3) {
+            throw new IllegalStateException("Unexpected Redis Lua sliding_window response: " + result);
+        }
+        boolean allowed = toLong(result.get(0)) == 1L;
+        long remaining = toLong(result.get(1));
+        long retryAfter = toLong(result.get(2));
+        recordMetric("sliding_window", allowed);
         return new RateLimitDecision(allowed, remaining, 0L, retryAfter);
     }
 
@@ -106,7 +146,16 @@ public class AtomicLuaRateLimiterService implements RateLimiter {
         long rpmRemaining = toLong(result.get(1));
         long tpmRemaining = toLong(result.get(2));
         long retryAfter = toLong(result.get(3));
+        recordMetric("dual_token_bucket", allowed);
         return new RateLimitDecision(allowed, rpmRemaining, tpmRemaining, retryAfter);
+    }
+
+    private void recordMetric(String algorithm, boolean allowed) {
+        meterRegistry.counter(
+                "ratelimiter.decisions.total",
+                "algorithm", algorithm,
+                "outcome", allowed ? "allowed" : "rejected"
+        ).increment();
     }
 
     private static long toLong(Object value) {

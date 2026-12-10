@@ -7,6 +7,7 @@ import com.vishalkumar.ratelimiter.model.RateLimitDecision;
 import com.vishalkumar.ratelimiter.service.AtomicLuaRateLimiterService;
 import com.vishalkumar.ratelimiter.service.LlmGatewayService;
 import com.vishalkumar.ratelimiter.service.NaiveRateLimiterService;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -28,15 +29,18 @@ public class GatewayController {
     private final AtomicLuaRateLimiterService atomicRateLimiter;
     private final NaiveRateLimiterService naiveRateLimiter;
     private final LlmGatewayService llmGatewayService;
+    private final MeterRegistry meterRegistry;
 
     public GatewayController(
             AtomicLuaRateLimiterService atomicRateLimiter,
             NaiveRateLimiterService naiveRateLimiter,
-            LlmGatewayService llmGatewayService
+            LlmGatewayService llmGatewayService,
+            MeterRegistry meterRegistry
     ) {
         this.atomicRateLimiter = atomicRateLimiter;
         this.naiveRateLimiter = naiveRateLimiter;
         this.llmGatewayService = llmGatewayService;
+        this.meterRegistry = meterRegistry;
     }
 
     @GetMapping("/ping")
@@ -70,12 +74,18 @@ public class GatewayController {
             @RequestParam String key,
             @RequestParam(defaultValue = "10") long capacity,
             @RequestParam(defaultValue = "0.0") double refillPerSecond,
+            @RequestParam(defaultValue = "60") long windowSeconds,
             @RequestParam(defaultValue = "1") long tokens,
             @RequestParam(defaultValue = "atomic") String mode
     ) {
-        RateLimitDecision decision = "naive".equalsIgnoreCase(mode)
-                ? naiveRateLimiter.tryConsume(key, capacity, refillPerSecond, tokens)
-                : atomicRateLimiter.tryConsume(key, capacity, refillPerSecond, tokens);
+        RateLimitDecision decision;
+        if ("naive".equalsIgnoreCase(mode)) {
+            decision = naiveRateLimiter.tryConsume(key, capacity, refillPerSecond, tokens);
+        } else if ("sliding_window".equalsIgnoreCase(mode)) {
+            decision = atomicRateLimiter.tryConsumeSlidingWindow(key, capacity, windowSeconds, tokens);
+        } else {
+            decision = atomicRateLimiter.tryConsume(key, capacity, refillPerSecond, tokens);
+        }
 
         if (!decision.allowed()) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
@@ -86,5 +96,25 @@ public class GatewayController {
         return ResponseEntity.ok()
                 .header("X-RateLimit-Remaining", String.valueOf(decision.rpmRemaining()))
                 .body(decision);
+    }
+
+    @GetMapping("/ratelimit/metrics")
+    public Map<String, Double> metricsSummary() {
+        return Map.of(
+                "tokenBucketAllowed", counterCount("token_bucket", "allowed"),
+                "tokenBucketRejected", counterCount("token_bucket", "rejected"),
+                "slidingWindowAllowed", counterCount("sliding_window", "allowed"),
+                "slidingWindowRejected", counterCount("sliding_window", "rejected"),
+                "dualQuotaAllowed", counterCount("dual_token_bucket", "allowed"),
+                "dualQuotaRejected", counterCount("dual_token_bucket", "rejected")
+        );
+    }
+
+    private double counterCount(String algorithm, String outcome) {
+        var counter = meterRegistry.find("ratelimiter.decisions.total")
+                .tag("algorithm", algorithm)
+                .tag("outcome", outcome)
+                .counter();
+        return counter != null ? counter.count() : 0.0;
     }
 }
